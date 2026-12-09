@@ -1,3 +1,6 @@
 Spectrenet_MP_logo.png
 SpectreNet_Core.lsl
 airport list
+.venv/
+__pycache__/
+*.pyc

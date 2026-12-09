@@ -1978,6 +1978,20 @@ def send_message():
     })
 
 
+
+def get_pending_messages(freq, since_id):
+    """Retrieve unread messages for a single frequency."""
+    if freq not in channels:
+        return []
+
+    channel = get_channel(freq)
+
+    return [
+        m for m in channel["messages"]
+        if m["id"] > since_id
+    ]
+
+
 @app.route("/fetch", methods=["GET"])
 def fetch_messages():
     housekeeping()
@@ -1993,23 +2007,49 @@ def fetch_messages():
         dict(request.args)
     )
 
-    if freq not in channels:
+    return jsonify({
+        "instance_id": SERVER_INSTANCE_ID,
+        "messages": get_pending_messages(freq, since_id)
+    })
+
+
+@app.route("/fetch_multi", methods=["GET"])
+def fetch_multi():
+    """Retrieve unread messages for both radio tuners."""
+
+    try:
+        freq1 = int(request.args["freq1"])
+        since1 = int(request.args["since1"])
+        freq2 = int(request.args["freq2"])
+        since2 = int(request.args["since2"])
+    except (KeyError, ValueError):
         return jsonify({
-            "instance_id": SERVER_INSTANCE_ID,
-            "messages": []
-        })
+            "error": "Invalid or missing tuner parameters"
+        }), 400
 
-    channel = get_channel(freq)
+    housekeeping()
+    process_runway_sequencing()
 
-    msgs = [
-        m for m in channel["messages"]
-        if m["id"] > since_id
-    ]
+    app.logger.info(
+        "[RX /fetch_multi] COM1=%r since=%r COM2=%r since=%r",
+        freq1,
+        since1,
+        freq2,
+        since2
+    )
 
     return jsonify({
         "instance_id": SERVER_INSTANCE_ID,
-        "messages": msgs
+        "com1": {
+            "frequency": freq1,
+            "messages": get_pending_messages(freq1, since1)
+        },
+        "com2": {
+            "frequency": freq2,
+            "messages": get_pending_messages(freq2, since2)
+        }
     })
+
 
 @app.route("/weather", methods=["POST"])
 def get_weather():
