@@ -2039,6 +2039,56 @@
           "max_simultaneous": 1
         }
       ]
+    },
+    "SLMB": {
+      "name": "Half Moon Bay Regional Airport",
+      "sender": "SLMB ATC",
+      "weather_zone": "COASTAL_MIXED",
+      "frequency": 122700,
+      "tower_frequency": 122800, 
+      "ground_frequency": 121800, 
+      "landings": ["18"],
+      "departures": ["36"],
+      "taxiways": ["Main"],
+      "runways": [
+      {
+        "id": "RWY_MAIN",
+        "physical_id": "RWY_MAIN",
+        "landing_ends": ["18"],
+        "takeoff_ends": ["36"]
+      }
+      ],
+      "helipads": [
+        {
+          "id": "H1",
+          "name": "Main 1",
+          "max_simultaneous": 1
+        },
+        {
+          "id": "H2",
+          "name": "Main 2",
+          "max_simultaneous": 1
+        }
+      ]
+    },
+    "SJAI": {
+      "name": "Jorgie Airport International",
+      "sender": "SJAI ATC",
+      "weather_zone": "COASTAL_MIXED",
+      "frequency": 122700,
+      "tower_frequency": 125125, 
+      "ground_frequency": 125125, 
+      "landings": ["18"],
+      "departures": ["36"],
+      "taxiways": ["Main"],
+      "runways": [
+      {
+        "id": "RWY_MAIN",
+        "physical_id": "RWY_MAIN",
+        "landing_ends": ["18"],
+        "takeoff_ends": ["36"]
+      }
+      ]
     }
   }
 }
