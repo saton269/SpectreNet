@@ -429,6 +429,23 @@
                 "NIGHT":     0.8
             }
         },
+        "SQUALL": {
+            "description": "fast-moving maritime squall",
+            "visibility": "POOR",
+            "style": "IFR",
+            "icon": "storm",
+            "transition": [
+                { "to": "RAIN", "chance": 0.35 },
+                { "to": "OVC", "chance": 0.25 },
+                { "to": "BKN", "chance": 0.10 }
+            ],
+            "time_bias": {
+                "MORNING": 0.6,
+                "AFTERNOON": 1.4,
+                "EVENING": 1.5,
+                "NIGHT": 1.0
+            }
+        },
         "SNOW": {
             "description": "snow showers",
             "visibility": "POOR",
