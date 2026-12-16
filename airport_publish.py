@@ -68,7 +68,7 @@ def atomic_write(path, data):
         if os.path.exists(tmp): os.unlink(tmp)
 
 
-def register_airport_api(app, path, zones, apply, busy):
+def register_airport_api(app, path, zones, apply, busy, verify_submission=None):
     def read():
         return json.loads(path.read_text(encoding='utf-8'))
     def authorized():
@@ -114,7 +114,7 @@ def register_airport_api(app, path, zones, apply, busy):
         if not re.fullmatch(r'[A-Z0-9]{2,12}',code): return jsonify(error='Invalid airport code'),400
         data=read(); old=data['airports'].get(code); removed=data.get('removed_airports',{}).get(code)
         if request.method=='GET':
-            result=jsonify(airport=old,revision=revision(old),removed=removed,removed_revision=revision(removed))
+            result=jsonify(airport=old,revision=revision(old),removed=removed,removed_revision=revision(removed),approved_submission_ids=[sid for sid,v in data.get('approved_airport_submissions',{}).items() if v.get('code')==code])
             result.headers['Cache-Control']='no-store'; return result
         body,error=write_body()
         if error is not None: return error
@@ -136,9 +136,17 @@ def register_airport_api(app, path, zones, apply, busy):
         entry=body.get('airport')
         try: validate(code,entry,zones)
         except (ValueError,TypeError,KeyError) as e: return jsonify(error=str(e)),400
+        sid=body.get('submission_id')
+        if sid is not None:
+            if verify_submission is None:return jsonify(error='Submission approval is not available'),503
+            try: verify_submission(sid,code,data,entry)
+            except ValueError as e:return jsonify(error=str(e)),409
         if old==entry: return jsonify(ok=True,revision=revision(old),unchanged=True)
         if busy(code): return jsonify(error='Airport has active traffic; try again later'),409
         data['airports'][code]=entry
+        if sid is not None:
+            # Atomically record approval in the same persistent file as the airport.
+            data.setdefault('approved_airport_submissions',{})[sid]={'code':code,'approved_at':datetime.now(timezone.utc).isoformat()}
         commit(data,code,entry,'published')
         return jsonify(ok=True,revision=revision(entry))
 

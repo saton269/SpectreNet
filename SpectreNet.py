@@ -12,6 +12,7 @@ import os
 import copy
 from pathlib import Path
 from airport_publish import register_airport_api
+from airport_submissions import register_submission_api
 
 
 app = Flask(__name__)
@@ -2144,7 +2145,8 @@ def airport_busy(code):
             or any(code in (v.get("origin"), v.get("destination")) for v in FLIGHT_PLAN_ROUTES.values()))
 
 
-register_airport_api(app, AIRPORT_FILE, ZONE_CONFIGS, apply_airport_update, airport_busy)
+verify_submission = register_submission_api(app, AIRPORT_FILE)
+register_airport_api(app, AIRPORT_FILE, ZONE_CONFIGS, apply_airport_update, airport_busy, verify_submission)
 
 
 if __name__ == "__main__":
