@@ -939,8 +939,11 @@ def cleanup_stale_flight_plans(now: float | None = None):
     if now is None:
         now = time.time()
 
-    if not ACTIVE_FLIGHT_PLANS:
-        return
+    # Discard orphan routes (e.g. an auto-cleared departure already consumed
+    # its active plan). They otherwise block airport maintenance indefinitely.
+    for key in list(FLIGHT_PLAN_ROUTES):
+        if key not in ACTIVE_FLIGHT_PLANS:
+            FLIGHT_PLAN_ROUTES.pop(key, None)
 
     # We need list(...) so we can modify the dict while iterating
     for key, ts in list(ACTIVE_FLIGHT_PLANS.items()):
@@ -2111,12 +2114,20 @@ def get_weather():
 
 def apply_airport_update(code, entry):
     # Single synchronous worker: no concurrent request can observe partial indexes.
-    ATC_TOWERS[code] = copy.deepcopy(entry)
+    if entry is None:
+        ATC_TOWERS.pop(code, None)
+        RUNWAY_END_TO_PHYSICAL.pop(code, None)
+        VALID_ENDS_BY_ACTION.pop(code, None)
+    else:
+        ATC_TOWERS[code] = copy.deepcopy(entry)
     build_runway_indexes()
     build_helipad_indexes()
     cleanup_helipads()
     WEATHER_ZONES.clear()
     init_weather_zones()
+    for zone in list(WEATHER_STATE):
+        if zone not in WEATHER_ZONES:
+            WEATHER_STATE.pop(zone, None)
     RUNWAY_STATE.pop(code, None)
     for key in list(PILOT_ASSIGNED_RUNWAY):
         if key[0] == code:

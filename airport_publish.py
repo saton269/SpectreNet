@@ -85,27 +85,11 @@ def register_airport_api(app, path, zones, apply, busy):
     def admin_airports():
         if not authorized(): return jsonify(error='Unauthorized'),401
         result=jsonify(read()); result.headers['Cache-Control']='no-store'; return result
-    @app.route('/api/admin/airports/<code>',methods=['GET','PUT'])
-    def admin_airport(code):
-        if not authorized(): return jsonify(error='Unauthorized'),401
-        data=read(); old=data['airports'].get(code)
-        if request.method=='GET':
-            result=jsonify(airport=old,revision=revision(old)); result.headers['Cache-Control']='no-store'; return result
-        if not os.environ.get('SPECTRE_AIRPORT_FILE') or not path.is_absolute():
-            return jsonify(error='Persistent airport file not configured'),503
-        if request.content_length is None or request.content_length>65536: return jsonify(error='Invalid request size'),413
-        body=request.get_json(silent=True)
-        if not isinstance(body,dict): return jsonify(error='Expected JSON object'),400
-        if body.get('revision')!=revision(old): return jsonify(error='Airport changed; review live version again'),409
-        entry=body.get('airport')
-        try: validate(code,entry,zones)
-        except (ValueError,TypeError,KeyError) as e: return jsonify(error=str(e)),400
-        if old==entry: return jsonify(ok=True,revision=revision(old),unchanged=True)
-        if busy(code): return jsonify(error='Airport has active traffic; try again later'),409
+    def commit(data, code, entry, action):
+        # Keep the old entire document before creating a new atomic version.
         backup_dir=path.parent/'backups'; backup_dir.mkdir(mode=0o700,exist_ok=True)
         backup=backup_dir/('airports-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'.json')
-        atomic_write(backup,data)
-        data['airports'][code]=entry
+        atomic_write(backup,read())
         atomic_write(path,data)
         try: apply(code,entry)
         except Exception:
@@ -113,5 +97,69 @@ def register_airport_api(app, path, zones, apply, busy):
             atomic_write(path,json.loads(backup.read_text(encoding='utf-8')))
             app.logger.exception('Airport reload failed; restoring previous file and recycling worker')
             os._exit(1)
-        app.logger.info('Airport published: %s',code)
+        app.logger.info('Airport %s: %s',action,code)
+
+    def write_body():
+        if not os.environ.get('SPECTRE_AIRPORT_FILE') or not path.is_absolute():
+            return None,(jsonify(error='Persistent airport file not configured'),503)
+        if request.content_length is None or request.content_length>65536:
+            return None,(jsonify(error='Invalid request size'),413)
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict): return None,(jsonify(error='Expected JSON object'),400)
+        return body,None
+
+    @app.route('/api/admin/airports/<code>',methods=['GET','PUT','DELETE'])
+    def admin_airport(code):
+        if not authorized(): return jsonify(error='Unauthorized'),401
+        if not re.fullmatch(r'[A-Z0-9]{2,12}',code): return jsonify(error='Invalid airport code'),400
+        data=read(); old=data['airports'].get(code); removed=data.get('removed_airports',{}).get(code)
+        if request.method=='GET':
+            result=jsonify(airport=old,revision=revision(old),removed=removed,removed_revision=revision(removed))
+            result.headers['Cache-Control']='no-store'; return result
+        body,error=write_body()
+        if error is not None: return error
+        if body.get('revision')!=revision(old): return jsonify(error='Airport changed; review live version again'),409
+        if request.method=='DELETE':
+            if body.get('confirm')!=code: return jsonify(error='Airport code confirmation required'),400
+            if old is None: return jsonify(error='Airport is not published'),404
+            if removed is not None: return jsonify(error='Conflicting removal record; contact administrator'),409
+            if busy(code): return jsonify(error='Airport has active traffic; try again later'),409
+            # Store the exact removed entry in the same atomic persistent document.
+            # The public directory and the radio only read the active airports key.
+            data.setdefault('removed_airports',{})[code]={
+                'airport':old,'removed_at':datetime.now(timezone.utc).isoformat()}
+            del data['airports'][code]
+            commit(data,code,None,'removed')
+            return jsonify(ok=True,revision=revision(None))
+        if removed is not None:
+            return jsonify(error='Airport was removed; restore it explicitly before publishing edits'),409
+        entry=body.get('airport')
+        try: validate(code,entry,zones)
+        except (ValueError,TypeError,KeyError) as e: return jsonify(error=str(e)),400
+        if old==entry: return jsonify(ok=True,revision=revision(old),unchanged=True)
+        if busy(code): return jsonify(error='Airport has active traffic; try again later'),409
+        data['airports'][code]=entry
+        commit(data,code,entry,'published')
+        return jsonify(ok=True,revision=revision(entry))
+
+    @app.post('/api/admin/airports/<code>/restore')
+    def restore_airport(code):
+        if not authorized(): return jsonify(error='Unauthorized'),401
+        if not re.fullmatch(r'[A-Z0-9]{2,12}',code): return jsonify(error='Invalid airport code'),400
+        body,error=write_body()
+        if error is not None: return error
+        if body.get('confirm')!=code: return jsonify(error='Airport code confirmation required'),400
+        data=read(); removed=data.get('removed_airports',{}).get(code)
+        if code in data['airports']: return jsonify(error='Airport already published; review live version'),409
+        if removed is None: return jsonify(error='No removed airport to restore'),404
+        if body.get('removed_revision')!=revision(removed):
+            return jsonify(error='Removal record changed; preview again'),409
+        if busy(code): return jsonify(error='Airport has active traffic; try again later'),409
+        # Restore the server's saved entry, not the caller's draft. Legacy airports
+        # may predate the current strict publish validator; their exact original
+        # configuration was already active and must be restored unchanged.
+        entry=removed['airport']
+        data['airports'][code]=entry
+        del data['removed_airports'][code]
+        commit(data,code,entry,'restored')
         return jsonify(ok=True,revision=revision(entry))
