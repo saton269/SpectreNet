@@ -8,6 +8,10 @@ from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import logging
+import os
+import copy
+from pathlib import Path
+from airport_publish import register_airport_api
 
 
 app = Flask(__name__)
@@ -21,7 +25,8 @@ app.logger.setLevel(logging.INFO)
 app.logger.info("🔥 ATC server starting up, custom logging should be visible")
 
 # Load airports and triggers from JSON
-with open("airports.json", "r") as f:
+AIRPORT_FILE = Path(os.environ.get("SPECTRE_AIRPORT_FILE", "airports.json"))
+with AIRPORT_FILE.open("r", encoding="utf-8") as f:
     airport_data = json.load(f)
 
 with open("atc_config.json", "r") as f:
@@ -2102,6 +2107,33 @@ def get_weather():
         "qnh": state.get("qnh"),
         "report": report
     })
+
+
+def apply_airport_update(code, entry):
+    # Single synchronous worker: no concurrent request can observe partial indexes.
+    ATC_TOWERS[code] = copy.deepcopy(entry)
+    build_runway_indexes()
+    build_helipad_indexes()
+    cleanup_helipads()
+    WEATHER_ZONES.clear()
+    init_weather_zones()
+    RUNWAY_STATE.pop(code, None)
+    for key in list(PILOT_ASSIGNED_RUNWAY):
+        if key[0] == code:
+            PILOT_ASSIGNED_RUNWAY.pop(key, None)
+
+
+def airport_busy(code):
+    housekeeping(force=True)
+    return (any((r.get("active") and r.get("expires_at", 0) > time.time()) or r.get("queue")
+                for r in RUNWAY_STATE.get(code, {}).values())
+            or any(k[0] == code for k in PILOT_ASSIGNED_HELIPAD)
+            or any(k[0] == code for k in ACTIVE_EMERGENCIES)
+            or any(k[0] == code for k in ACTIVE_FLIGHT_PLANS)
+            or any(code in (v.get("origin"), v.get("destination")) for v in FLIGHT_PLAN_ROUTES.values()))
+
+
+register_airport_api(app, AIRPORT_FILE, ZONE_CONFIGS, apply_airport_update, airport_busy)
 
 
 if __name__ == "__main__":
