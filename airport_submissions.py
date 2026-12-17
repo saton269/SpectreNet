@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from flask import request, jsonify
 from urllib.parse import urlsplit, unquote, quote
 
-CODE=re.compile(r'[A-Z0-9]{2,12}')
+CODE=re.compile(r'[A-Za-z]{4}')
 RUNWAY=re.compile(r'RWY_[A-Z0-9]{1,16}')
 END=re.compile(r'(0[1-9]|[12][0-9]|3[0-6])[LRC]?')
 PAD=re.compile(r'H[1-9][0-9]{0,3}')
@@ -27,6 +27,12 @@ def text(value,label,limit,required=True):
     require(len(value)<=limit and (value or not required),f'Invalid {label}')
     require(not any(ord(c)<32 and c not in '\n\t' for c in value),f'Invalid {label}')
     return value
+
+def normalize_code(value):
+    require(isinstance(value,str),'Airport code must contain exactly four letters (A–Z)')
+    value=value.strip()
+    require(CODE.fullmatch(value),'Airport code must contain exactly four letters (A–Z)')
+    return value.upper()
 
 def normalize_name(v):
     return ' '.join(v.casefold().split())
@@ -49,10 +55,9 @@ def parse_slurl(value):
 
 def normalize_submission(body):
     require(isinstance(body,dict),'Expected a JSON object')
-    code=text(body.get('code'),'airport code',12).upper()
-    require(CODE.fullmatch(code),'Airport code must contain 2–12 letters or numbers')
+    code=normalize_code(body.get('code'))
     name=text(body.get('name'),'airport name',120)
-    contact=text(body.get('contact'),'Second Life avatar name',80)
+    contact=text(body.get('contact'),'Second Life username or legacy name',80)
     sim,x,y,z,slurl=parse_slurl(body.get('slurl'))
     area=body.get('area'); require(area in AREAS,'Select geographical area')
     typ=body.get('type'); require(typ in TYPES,'Select facility type')
@@ -158,8 +163,7 @@ def register_submission_api(app,airport_path):
         if deny is not None:return deny
         if request.method=='OPTIONS':return public_response({})
         try:
-            code=text(request.args.get('code',''),'airport code',12).upper()
-            require(CODE.fullmatch(code),'Enter a valid airport code')
+            code=normalize_code(request.args.get('code',''))
             name=normalize_name(text(request.args.get('name',''),'airport name',120,False))
             with db() as conn:message=duplicate(conn,doc(),code,name)
             return public_response({'available':not message,'message':message or 'Airport code is available!'})
