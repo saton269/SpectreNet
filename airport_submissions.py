@@ -9,6 +9,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from flask import request, jsonify
+from urllib.parse import urlsplit, unquote, quote
 
 CODE=re.compile(r'[A-Z0-9]{2,12}')
 RUNWAY=re.compile(r'RWY_[A-Z0-9]{1,16}')
@@ -30,13 +31,29 @@ def text(value,label,limit,required=True):
 def normalize_name(v):
     return ' '.join(v.casefold().split())
 
+def parse_slurl(value):
+    value=text(value,'airport SLURL',500)
+    try:
+        u=urlsplit(value)
+        require(u.scheme in ('http','https') and u.netloc.lower()=='maps.secondlife.com' and not u.query and not u.fragment,'Use a Second Life Maps SLURL')
+        parts=u.path.strip('/').split('/')
+        require(len(parts)==5 and parts[0]=='secondlife','SLURL must include region, X, Y and Z')
+        region=text(unquote(parts[1],errors='strict'),'SL region name',100)
+        require(not any(c in region for c in '/\\') and not any(ord(c)<32 for c in region),'Invalid region name')
+        require(all(re.fullmatch(r'[0-9]{1,5}',p) for p in parts[2:]),'Invalid SLURL coordinates')
+        x,y,z=map(int,parts[2:])
+        require(0<=x<=255 and 0<=y<=255 and 0<=z<=4096,'SLURL coordinates out of range')
+        return region,x,y,z,f'https://maps.secondlife.com/secondlife/{quote(region,safe="")}/{x}/{y}/{z}'
+    except (ValueError,UnicodeError) as e:
+        raise ValueError(str(e)) from e
+
 def normalize_submission(body):
     require(isinstance(body,dict),'Expected a JSON object')
     code=text(body.get('code'),'airport code',12).upper()
     require(CODE.fullmatch(code),'Airport code must contain 2–12 letters or numbers')
     name=text(body.get('name'),'airport name',120)
     contact=text(body.get('contact'),'Second Life avatar name',80)
-    sim=text(body.get('sim_name'),'SL region name',100)
+    sim,x,y,z,slurl=parse_slurl(body.get('slurl'))
     area=body.get('area'); require(area in AREAS,'Select geographical area')
     typ=body.get('type'); require(typ in TYPES,'Select facility type')
     size=body.get('size'); require(size in ('Small','Medium','Large','Unsure'),'Select facility size')
@@ -48,8 +65,6 @@ def normalize_submission(body):
     tower=freq(body.get('tower_frequency'),'tower')
     ground=tower if mode=='Shared' else freq(body.get('ground_frequency'),'ground')
     atis=freq(body.get('atis_frequency'),'ATIS',True)
-    require(type(body.get('x')) is int and 0<=body['x']<=255,'Local X must be 0–255')
-    require(type(body.get('y')) is int and 0<=body['y']<=255,'Local Y must be 0–255')
     taxi=text(body.get('taxi',''),'taxiways',500,False) or 'Main'
     require(all(len(v.strip())<=100 for v in taxi.split(',')),'Taxiway name too long')
     runs=body.get('runways');pads=body.get('pads')
@@ -84,7 +99,7 @@ def normalize_submission(body):
         out_pads.append(dict(id=pid,name=text(p.get('name'),'helipad name',120),capacity=capacity,notes=''))
     require(body.get('confirm_owner') is True,'Confirm you are authorized to submit this airport')
     require(not body.get('website'),'Submission could not be accepted')
-    return dict(code=code,name=name,contact=contact,sim_name=sim,x=body['x'],y=body['y'],
+    return dict(code=code,name=name,contact=contact,sim_name=sim,x=x,y=y,z=z,slurl=slurl,
                 area=area,type=typ,size=size,mode=mode,tower=tower/1000,ground=ground/1000,
                 atis=atis/1000 if atis is not None else None,taxi=taxi,
                 runways=out_runs,pads=out_pads,notes=text(body.get('notes',''),'notes',1000,False))
@@ -117,11 +132,11 @@ def register_submission_api(app,airport_path):
     def duplicate(conn,data,code,name):
         existing=data['airports']
         if code in existing or code in data.get('removed_airports',{}):
-            return 'This airport code already exists in SpectreNet or has been removed.'
+            return 'This airport code is already registered or reserved.'
         if name and any(normalize_name(a.get('name',''))==name for a in existing.values()):
             return 'An airport with this name already exists.'
         if any(r['code']==code or (name and r['name_key']==name) for r in pending_rows(conn,data)):
-            return 'An airport with this code or name is already awaiting review.'
+            return 'An application for this airport is awaiting review.'
         return None
     def public_response(payload,status=200):
         r=jsonify(payload);r.status_code=status
@@ -147,7 +162,7 @@ def register_submission_api(app,airport_path):
             require(CODE.fullmatch(code),'Enter a valid airport code')
             name=normalize_name(text(request.args.get('name',''),'airport name',120,False))
             with db() as conn:message=duplicate(conn,doc(),code,name)
-            return public_response({'available':not message,'message':message or 'No matching published or pending airport found.'})
+            return public_response({'available':not message,'message':message or 'Airport code is available!'})
         except ValueError as e:return public_response({'error':str(e)},400)
     @app.route('/api/airport-submissions',methods=['POST','OPTIONS'])
     def submit_airport():
