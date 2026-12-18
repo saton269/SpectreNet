@@ -9,7 +9,46 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from flask import request, jsonify
-from urllib.parse import urlsplit, unquote, quote
+from urllib.parse import urlsplit, unquote, quote, urlencode
+from urllib.request import Request, urlopen
+
+TURNSTILE_URL='https://challenges.cloudflare.com/turnstile/v0/siteverify'
+TURNSTILE_ACTION='airport_submission'
+TURNSTILE_HOSTS={'spectreindustries.pages.dev','development.spectreindustries.pages.dev'}
+
+class VerificationUnavailable(Exception):
+    pass
+
+def verify_turnstile(token, origin=None):
+    """Return only after Cloudflare confirms a genuine challenge for our form."""
+    secret=os.environ.get('SPECTRE_TURNSTILE_SECRET','').strip()
+    # Never enable a hosted API with Cloudflare's public dummy secret keys.
+    if not secret or re.fullmatch(r'[123]x0+[A-Z]{2}',secret):
+        raise VerificationUnavailable()
+    if not isinstance(token,str) or not token or len(token)>2048 or not token.strip():
+        raise ValueError('Complete the security verification before submitting.')
+    if 'DUMMY.TOKEN' in token:
+        raise ValueError('Use the hosted website to complete real security verification.')
+    req=Request(TURNSTILE_URL,data=urlencode({'secret':secret,'response':token}).encode('ascii'),
+                headers={'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},
+                method='POST')
+    try:
+        with urlopen(req,timeout=5) as response:
+            result=json.loads(response.read(16384))
+    except (OSError,ValueError):
+        raise VerificationUnavailable() from None
+    if not isinstance(result,dict):
+        raise VerificationUnavailable()
+    if result.get('success') is not True:
+        errors=result.get('error-codes',[])
+        if not isinstance(errors,list) or any(e in errors for e in ('missing-input-secret','invalid-input-secret','internal-error','bad-request')):
+            raise VerificationUnavailable()
+        raise ValueError('Security verification failed or expired. Please try again.')
+    hostname=result.get('hostname')
+    if not isinstance(hostname,str) or hostname not in TURNSTILE_HOSTS or result.get('action')!=TURNSTILE_ACTION:
+        raise ValueError('Security verification is not valid for this website.')
+    if origin and urlsplit(origin).hostname!=hostname:
+        raise ValueError('Security verification is not valid for this website.')
 
 CODE=re.compile(r'[A-Za-z]{4}')
 RUNWAY=re.compile(r'RWY_[A-Z0-9]{1,16}')
@@ -114,7 +153,7 @@ def register_submission_api(app,airport_path):
     # approval IDs, committed atomically with the published airport.
     db_path=airport_path.parent/'airport_submissions.sqlite3'
     attempts=deque()
-    origins={'https://spectreindustries.pages.dev'}
+    origins={'https://'+host for host in TURNSTILE_HOSTS}
     origins.update(f'http://{host}:{port}' for host in ('localhost','127.0.0.1') for port in (8000,8080,5500))
     origins.update(v.strip() for v in os.environ.get('SPECTRE_SUBMISSION_ORIGINS','').split(',') if v.strip())
     def enabled():
@@ -180,7 +219,10 @@ def register_submission_api(app,airport_path):
         if not request.is_json or request.content_length is None or request.content_length>24576:
             return public_response({'error':'Invalid submission size or format'},400)
         try:
-            payload=normalize_submission(request.get_json(silent=True))
+            body=request.get_json(silent=True)
+            payload=normalize_submission(body)
+            # Verify before taking a DB write lock. Never persist the token or secret.
+            verify_turnstile(body.get('turnstile_token'),request.headers.get('Origin'))
             data=doc()
             with db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
@@ -196,6 +238,7 @@ def register_submission_api(app,airport_path):
                 conn.execute('INSERT INTO submissions(id,code,name_key,payload,created) VALUES(?,?,?,?,?)',
                     (sid,payload['code'],normalize_name(payload['name']),json.dumps(payload,ensure_ascii=False),now))
             return public_response({'ok':True,'submission_id':sid,'status':'pending'},201)
+        except VerificationUnavailable:return public_response({'error':'Security verification is temporarily unavailable. Please try again later.'},503)
         except ValueError as e:return public_response({'error':str(e)},400)
     def serialize(row):
         return dict(id=row['id'],created_at=datetime.fromtimestamp(row['created'],timezone.utc).isoformat(),survey=json.loads(row['payload']))
