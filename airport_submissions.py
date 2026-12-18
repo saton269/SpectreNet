@@ -1,5 +1,7 @@
 """Public add-only airport requests, with a private SQLite review queue."""
 import hmac
+import logging
+from threading import Thread, BoundedSemaphore
 import json
 import os
 import re
@@ -15,6 +17,66 @@ from urllib.request import Request, urlopen
 TURNSTILE_URL='https://challenges.cloudflare.com/turnstile/v0/siteverify'
 TURNSTILE_ACTION='airport_submission'
 TURNSTILE_HOSTS={'spectreindustries.pages.dev','development.spectreindustries.pages.dev'}
+
+_notification_slots = BoundedSemaphore(4)
+_notification_log = logging.getLogger(__name__)
+
+
+def send_discord_notification(payload, created, sid, *, test=False):
+    """Send one notification; never log the webhook URL or contact data."""
+    webhook = os.environ.get('SPECTRE_DISCORD_WEBHOOK', '').strip()
+    if not webhook:
+        return False
+    try:
+        parsed = urlsplit(webhook)
+        if (parsed.scheme != 'https' or parsed.netloc != 'discord.com'
+                or not re.fullmatch(r'/api/webhooks/[0-9]+/[A-Za-z0-9_-]+', parsed.path)
+                or parsed.query or parsed.fragment):
+            _notification_log.warning('Invalid Discord webhook configuration')
+            return False
+        environment = os.environ.get('SPECTRE_ENVIRONMENT', 'DEV').strip().upper()
+        if environment not in ('DEV', 'PROD'):
+            environment = 'UNKNOWN'
+        embed = {
+            'title': 'Notification test' if test else 'New airport submission',
+            'color': 0x389FD5,
+            'description': f"{payload['code']} — {payload['name']}",
+            'fields': [
+                {'name': 'Submitted by', 'value': payload['contact'], 'inline': True},
+                {'name': 'Environment', 'value': environment, 'inline': True},
+                {'name': 'Continent', 'value': payload['area'], 'inline': True},
+                {'name': 'Status', 'value': 'Test only' if test else 'Awaiting review', 'inline': True},
+            ],
+            'timestamp': datetime.fromtimestamp(created, timezone.utc).isoformat(),
+            'footer': {'text': 'Spectre Industries | Technology Behind Every Operation.'},
+        }
+        req = Request(webhook, data=json.dumps({'embeds': [embed],
+                      'allowed_mentions': {'parse': []}}).encode('utf-8'),
+                      headers={'Content-Type': 'application/json', 'User-Agent': 'SpectreNet/1.0'}, method='POST')
+        with urlopen(req, timeout=5) as response:
+            return 200 <= response.status < 300
+    except Exception as exc:
+        _notification_log.warning('Discord notification failed for %s (%s)', sid, type(exc).__name__)
+        return False
+
+
+def queue_discord_notification(payload, created, sid):
+    if not os.environ.get('SPECTRE_DISCORD_WEBHOOK', '').strip():
+        return
+    if not _notification_slots.acquire(blocking=False):
+        _notification_log.warning('Discord notification capacity reached for %s', sid)
+        return
+    def deliver():
+        try:
+            send_discord_notification(payload, created, sid)
+        finally:
+            _notification_slots.release()
+    try:
+        Thread(target=deliver, name='spectre-discord', daemon=True).start()
+    except Exception:
+        _notification_slots.release()
+        _notification_log.warning('Could not start Discord notification for %s', sid)
+
 
 class VerificationUnavailable(Exception):
     pass
@@ -237,6 +299,7 @@ def register_submission_api(app,airport_path):
                 sid=uuid.uuid4().hex
                 conn.execute('INSERT INTO submissions(id,code,name_key,payload,created) VALUES(?,?,?,?,?)',
                     (sid,payload['code'],normalize_name(payload['name']),json.dumps(payload,ensure_ascii=False),now))
+            queue_discord_notification(payload, now, sid)
             return public_response({'ok':True,'submission_id':sid,'status':'pending'},201)
         except VerificationUnavailable:return public_response({'error':'Security verification is temporarily unavailable. Please try again later.'},503)
         except ValueError as e:return public_response({'error':str(e)},400)
@@ -270,3 +333,13 @@ def register_submission_api(app,airport_path):
             if any(normalize_name(a.get('name',''))==normalize_name(entry['name']) for a in data['airports'].values()):
                 raise ValueError('Airport name already exists')
     return verify_approval
+
+
+if __name__ == '__main__':
+    import sys
+    if sys.argv[1:] != ['--test-discord']:
+        raise SystemExit('Usage: python airport_submissions.py --test-discord')
+    ok = send_discord_notification({'code': 'TEST', 'name': 'SpectreNet notification check',
+        'contact': 'System administrator', 'area': 'Not applicable'}, time.time(), 'test', test=True)
+    print('Discord test delivered.' if ok else 'Discord test failed or webhook not configured.')
+    raise SystemExit(0 if ok else 1)
