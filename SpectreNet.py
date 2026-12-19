@@ -17,13 +17,24 @@ from airport_submissions import register_submission_api
 
 app = Flask(__name__)
 
-# Make sure Python's root logging is at least INFO
-logging.basicConfig(level=logging.INFO)
+# Configure logging independently for each environment.
+LOG_LEVEL = os.environ.get("SPECTRE_LOG_LEVEL", "INFO").strip().upper()
 
-# Make sure Flask's logger is also INFO
-app.logger.setLevel(logging.INFO)
+if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+    raise ValueError(f"Invalid SPECTRE_LOG_LEVEL: {LOG_LEVEL}")
 
-app.logger.info("🔥 ATC server starting up, custom logging should be visible")
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(levelname)s:%(name)s:%(message)s"
+)
+
+app.logger.setLevel(LOG_LEVEL)
+
+app.logger.info(
+    "SpectreNet starting | Environment: %s | Logging: %s",
+    os.environ.get("SPECTRE_ENVIRONMENT", "UNKNOWN"),
+    LOG_LEVEL
+)
 
 # Load airports and triggers from JSON
 AIRPORT_FILE = Path(os.environ.get("SPECTRE_AIRPORT_FILE", "airports.json"))
@@ -1940,12 +1951,9 @@ def send_message():
     sender = data.get("sender", "UNKNOWN")
     sender_uuid = data.get("sender_uuid")
 
-    app.logger.info(
-        "[RX /send] freq=%r sender=%r text=%r full_json=%s",
-        freq,
-        sender,
-        text,
-        json.dumps(data, ensure_ascii=False)
+    app.logger.debug(
+        "[RX /send] freq=%r",
+        freq
     )
 
     if not text:
@@ -2009,11 +2017,10 @@ def fetch_messages():
     freq = int(request.args.get("frequency", 16))
     since_id = int(request.args.get("since_id", 0))
 
-    app.logger.info(
-        "[RX /fetch] freq=%r since=%r query=%r",
+    app.logger.debug(
+        "[RX /fetch] freq=%r since=%r",
         freq,
-        since_id,
-        dict(request.args)
+        since_id
     )
 
     return jsonify({
@@ -2039,7 +2046,7 @@ def fetch_multi():
     housekeeping()
     process_runway_sequencing()
 
-    app.logger.info(
+    app.logger.debug(
         "[RX /fetch_multi] COM1=%r since=%r COM2=%r since=%r",
         freq1,
         since1,
