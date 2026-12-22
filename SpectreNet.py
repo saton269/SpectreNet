@@ -1224,6 +1224,41 @@ def process_runway_sequencing():
 # ---------------------------
 # ATC Bot Logic
 # ---------------------------
+def resolve_selected_airport(selected_role, channel):
+    if not isinstance(selected_role, str) or not selected_role:
+        return None
+
+    icao = selected_role.split()[0].upper()
+    airport = ATC_TOWERS.get(icao)
+
+    if not airport:
+        return None
+
+    tower_freq = airport.get(
+        "tower_frequency",
+        airport.get("frequency", DEFAULT_FREQUENCY)
+    )
+
+    ground_freq = airport.get(
+        "ground_frequency", tower_freq
+    )
+
+    tower_sender = airport.get(
+        "tower_sender", f"{icao} Tower"
+    )
+
+    ground_sender = airport.get(
+        "ground_sender", f"{icao} Ground"
+    )
+
+    if selected_role == tower_sender and channel == tower_freq:
+        return icao
+
+    if selected_role == ground_sender and channel == ground_freq:
+        return icao
+
+    return None
+
 def get_sender_for_frequency(freq):
     matches = set()
 
@@ -1242,18 +1277,13 @@ def get_sender_for_frequency(freq):
             matches.add(
                 cfg.get("ground_sender", f"{icao} Ground")
             )
-    app.logger.info(
-        "ATC frequency lookup: %s | Matches: %s",
-        freq,
-        matches
-    )
     
     if len(matches) == 1:
         return next(iter(matches))
 
     return "SpectreNet"
 
-def handle_atc(message_text: str, channel: int, sender_name: str):
+def handle_atc(message_text: str, channel: int, sender_name: str, selected_role: str = ""):
     """
     Process ATC bot responses.
     Message format: AIRPORT_CODE, CALLSIGN, request ...
@@ -1308,6 +1338,36 @@ def handle_atc(message_text: str, channel: int, sender_name: str):
 
     # Tower-style requests (takeoff / landing, you can add more actions)
     is_tower_request = any(p in request_text for p in TOWER_TRIGGER_PHRASES)
+
+        # Validate the selected airport before normal ATC routing.
+    selected_icao = resolve_selected_airport(
+        selected_role, channel
+    )
+
+    if (
+        selected_icao
+        and selected_icao != airport_code
+        and not has_emergency
+    ):
+        if is_flight_plan_request(original_request_text):
+            return None
+
+        if is_tower_request:
+            correct_freq = tower_freq
+            target_role = "Tower"
+        elif is_ground_request:
+            correct_freq = ground_freq
+            target_role = "Ground"
+        else:
+            return None
+
+        response_text = (
+            f"{callsign}, you are currently communicating "
+            f"with {selected_icao}. Select {airport_code} "
+            f"{target_role} on {format_freq(correct_freq)}."
+        )
+
+        return response_text, selected_role
 
     # =========================================================
     # 1) Redirects: real ground/tower requests on the *wrong* freq
@@ -1977,6 +2037,7 @@ def send_message():
     text = data.get("text", "").strip()
     sender = data.get("sender", "UNKNOWN")
     sender_uuid = data.get("sender_uuid")
+    selected_role = data.get("selected_role", "")
 
     app.logger.debug(
         "[RX /send] freq=%r",
@@ -2005,7 +2066,9 @@ def send_message():
     channel["messages"].append(msg)
     channel["next_id"] += 1
 
-    atc_response = handle_atc(text, freq, sender)
+    atc_response = handle_atc(
+        text, freq, sender, selected_role
+    )
     if atc_response:
         atc_text, atc_sender = atc_response
         atc_msg = {
