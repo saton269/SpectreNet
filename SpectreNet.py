@@ -2144,6 +2144,12 @@ def fetch_multi():
         since2
     )
 
+    shared = (
+        request.args.get("shared") == "1"
+        and freq1 == freq2
+        and since1 == since2
+    )
+
     return jsonify({
         "instance_id": SERVER_INSTANCE_ID,
         "com1": {
@@ -2152,7 +2158,10 @@ def fetch_multi():
         },
         "com2": {
             "frequency": freq2,
-            "messages": get_pending_messages(freq2, since2)
+            "messages": (
+                [] if shared
+                else get_pending_messages(freq2, since2)
+            )
         }
     })
 
