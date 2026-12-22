@@ -1242,7 +1242,12 @@ def get_sender_for_frequency(freq):
             matches.add(
                 cfg.get("ground_sender", f"{icao} Ground")
             )
-
+    app.logger.info(
+        "ATC frequency lookup: %s | Matches: %s",
+        freq,
+        matches
+    )
+    
     if len(matches) == 1:
         return next(iter(matches))
 
