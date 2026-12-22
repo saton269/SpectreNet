@@ -1224,6 +1224,30 @@ def process_runway_sequencing():
 # ---------------------------
 # ATC Bot Logic
 # ---------------------------
+def get_sender_for_frequency(freq):
+    matches = set()
+
+    for icao, cfg in ATC_TOWERS.items():
+        tower_freq = cfg.get(
+            "tower_frequency",
+            cfg.get("frequency", DEFAULT_FREQUENCY)
+        )
+        ground_freq = cfg.get("ground_frequency", tower_freq)
+
+        if freq == tower_freq:
+            matches.add(
+                cfg.get("tower_sender", f"{icao} Tower")
+            )
+        elif freq == ground_freq:
+            matches.add(
+                cfg.get("ground_sender", f"{icao} Ground")
+            )
+
+    if len(matches) == 1:
+        return next(iter(matches))
+
+    return "SpectreNet"
+
 def handle_atc(message_text: str, channel: int, sender_name: str):
     """
     Process ATC bot responses.
@@ -1359,24 +1383,22 @@ def handle_atc(message_text: str, channel: int, sender_name: str):
             # Prefer tower if this handler has tower_freq, otherwise ground
             if (is_tower_request and not is_flight_plan_request(original_request_text)):
                 correct_freq = tower_freq
-                sender_role = tower.get("tower_sender", f"{airport_code} Tower")
             elif (is_ground_request and not is_flight_plan_request(original_request_text)):
                 correct_freq = ground_freq
-                sender_role = tower.get("ground_sender", f"{airport_code} Ground")
             else:
                 return None
 
-            freq_str = format_freq(correct_freq)
+            # Identify the controller on the actual tuned frequency
+            sender_role = get_sender_for_frequency(channel)
 
             response_text = template.format(
                 CALLSIGN=callsign,
                 REQUESTED_AIRPORT=airport_code,
-                FREQUENCY=freq_str
+                FREQUENCY=format_freq(correct_freq)
             )
-            full_text = f"{callsign}, {response_text}"
 
-            full_text = full_text[0].upper() + full_text[1:]
-            return full_text, sender_role
+            response_text = response_text[0].upper() + response_text[1:]
+            return response_text, sender_role
 
 
     # =========================================================
