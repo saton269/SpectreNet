@@ -5,7 +5,7 @@ import random
 import re
 import uuid
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import logging
 import os
@@ -601,15 +601,17 @@ def make_initial_weather_state(zone_name: str) -> dict:
     qnh_var   = cfg.get("qnh_variation", 8)
     favored   = cfg.get("favored_conditions", ["CLEAR", "FEW", "BKN"])
 
-    condition = random.choice(favored)
+    temp = base_temp + random.randint(-temp_var, temp_var)
+    wind_speed = random.randint(wind_min, wind_max)
+    condition = pick_next_condition(WEATHER_CONFIG, zone_name, temp=temp, wind_speed=wind_speed)
 
     return {
         "condition": condition,
         "wind_dir": random.randint(0, 359),
-        "wind_speed": random.randint(wind_min, wind_max),
+        "wind_speed": wind_speed,
         "visibility": CONDITION_CONFIGS.get(condition, {}).get("visibility", "GOOD"),
         "style": CONDITION_CONFIGS.get(condition, {}).get("style", "VFR"),
-        "temp": base_temp + random.randint(-temp_var, temp_var),
+        "temp": temp,
         "qnh": qnh_mean + random.randint(-qnh_var, qnh_var),
         "last_update": time.time(),
         "zone": zone_name
@@ -618,59 +620,36 @@ def make_initial_weather_state(zone_name: str) -> dict:
 def step_value(value, step, min_v, max_v):
     return max(min_v, min(max_v, value + random.randint(-step, step)))
 
-def pick_next_condition(config, zone_name, current_condition=None, now=None):
-    zones = config["zones"]
-    cond_def = config["conditions"]
+def pick_next_condition(config, zone_name, current_condition=None, now=None, *, temp=None, wind_speed=None):
+    zone = config["zones"].get(zone_name, {})
+    definitions = config["conditions"]
+    favored = set(zone.get("favored_conditions") or config["defaults"]["favored_conditions"])
+    window = get_sl_day_window(now)
 
-    zone = zones[zone_name]
-    time_window = get_sl_day_window()  # e.g. "AFTERNOON"
+    def eligible(name):
+        if name not in definitions:
+            return False
+        c = definitions[name]
+        # Specialized phenomena are restricted to climates that favor them.
+        if name in {"MONSOON", "SQUALL", "SEA_FOG", "DUST", "SMOG", "SNOW", "FREEZING_FOG", "BLOWING_SNOW"} and name not in favored:
+            return False
+        return ((temp is None or c.get("min_temp", -100) <= temp <= c.get("max_temp", 100))
+                and (wind_speed is None or wind_speed >= c.get("min_wind", 0)))
 
-    # 1) Decide candidate conditions
-    if current_condition:
-        # Use transitions from the current condition
-        base = cond_def[current_condition]
-        transitions = base.get("transition", [])
-
-        # Include "stay the same" as an implicit option
-        candidates = [(current_condition, 1.0)]
-        for t in transitions:
-            candidates.append((t["to"], t["chance"]))
+    candidates = {}
+    if current_condition in definitions and eligible(current_condition):
+        candidates[current_condition] = 1.0
+        for transition in definitions[current_condition].get("transition", []):
+            name = transition["to"]
+            if eligible(name):
+                candidates[name] = candidates.get(name, 0) + transition["chance"] * (1.5 if name in favored else 0.25)
     else:
-        # No current condition: pick from the zone's favored list
-        conds = zone.get("favored_conditions") or config["defaults"]["favored_conditions"]
-        candidates = [(c, 1.0) for c in conds]
-
-    # 2) Apply time-of-day bias
-    weighted = []
-    for name, base_chance in candidates:
-        cdef = cond_def.get(name, {})
-        time_bias = 1.0
-
-        if time_window:
-            bias_map = cdef.get("time_bias", {})
-            time_bias = bias_map.get(time_window, 1.0)
-
-        weight = base_chance * time_bias
-        if weight > 0:
-            weighted.append((name, weight))
-
-    # Safety: if everything got zero’d somehow
-    if not weighted:
-        # fallback to current_condition or CLEAR
-        return current_condition or "CLEAR"
-
-    # 3) Random choice using weights
-    total = sum(w for _, w in weighted)
-    r = random.random() * total
-    upto = 0.0
-
-    for name, w in weighted:
-        upto += w
-        if r <= upto:
-            return name
-
-    # Fallback
-    return weighted[-1][0]
+        candidates = {name: 1.0 for name in sorted(favored) if eligible(name)}
+    if not candidates:
+        return "CLEAR"
+    names = list(candidates)
+    weights = [candidates[n] * definitions[n].get("time_bias", {}).get(window, 1.0) for n in names]
+    return random.choices(names, weights=weights, k=1)[0] if sum(weights) > 0 else names[0]
 
 def update_zone_weather(state: dict):
     zone_name = state["zone"]
@@ -695,7 +674,7 @@ def update_zone_weather(state: dict):
 
     # Condition transition using config
     current_cond = state.get("condition")
-    new_cond = pick_next_condition(WEATHER_CONFIG, zone_name, current_cond)
+    new_cond = pick_next_condition(WEATHER_CONFIG, zone_name, current_cond, temp=state["temp"], wind_speed=state["wind_speed"])
     state["condition"] = new_cond
 
     cond_cfg = CONDITION_CONFIGS.get(new_cond, {})
@@ -748,7 +727,7 @@ def format_metar_from_state(icao: str, state: dict | None) -> str | None:
         return None
 
     # Time: DDHHMMZ in UTC
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     time_str = now.strftime("%d%H%MZ")
 
     # Wind
@@ -767,70 +746,15 @@ def format_metar_from_state(icao: str, state: dict | None) -> str | None:
     else:
         wind_str = f"{wind_dir:03d}{wind_speed:02d}KT"
 
-    # Visibility buckets from your "visibility" string
-    vis_code = (state.get("visibility") or "").upper()
-    if vis_code == "GOOD":
-        vis_str = "10SM"
-    elif vis_code in ("MODERATE", "MOD"):
-        vis_str = "6SM"
-    elif vis_code in ("POOR", "LOW"):
-        vis_str = "3SM"
-    else:
-        vis_str = "10SM"
-
-    # Clouds from your "condition" string
     cond = (state.get("condition") or "").upper()
-
-    wx_str = ""
-    clouds_str = ""
-
-    if cond == "CLEAR":
-        clouds_str = "SKC"
-
-    elif cond == "FEW":
-        clouds_str = "FEW020"
-
-    elif cond == "BKN":
-        clouds_str = "BKN030"
-
-    elif cond == "OVC":
-        clouds_str = "OVC015"
-
-    elif cond == "RAIN":
-        wx_str = "RA"
-        clouds_str = "BKN025"
-
-    elif cond == "STORM":
-        wx_str = "TSRA"
-        clouds_str = "BKN030CB"
-
-    elif cond == "MONSOON":
-        wx_str = "+RA"
-        clouds_str = "OVC020"
-
-    elif cond == "SNOW":
-        wx_str = "SN"
-        clouds_str = "OVC020"
-
-    elif cond == "MIST":
-        wx_str = "BR"
-        clouds_str = "FEW005"
-
-    elif cond == "FOG":
-        wx_str = "FG"
-        clouds_str = "OVC003"
-
-    elif cond == "HAZE":
-        wx_str = "HZ"
-        clouds_str = "NSC"
-
-    elif cond == "DUST":
-        wx_str = "DU"
-        clouds_str = "NSC"
-
-    else:
-        clouds_str = "NSC"
-
+    metar = CONDITION_CONFIGS.get(cond, {}).get("metar", {})
+    miles = metar.get("visibility_sm", {"GOOD": 10, "MODERATE": 6, "POOR": 3}.get(state.get("visibility"), 10))
+    vis_str = "1/2SM" if miles == 0.5 else f"{miles:g}SM"
+    wx_str = metar.get("weather", "")
+    clouds_str = metar.get("clouds", "NSC")
+    gust = metar.get("gust_increment", 0)
+    if gust >= 10 and wind_speed > 1:
+        wind_str = f"{wind_dir:03d}{wind_speed:02d}G{wind_speed + gust:02d}KT"
 
     # Temperature / (fake) dewpoint
     try:
@@ -838,7 +762,7 @@ def format_metar_from_state(icao: str, state: dict | None) -> str | None:
     except (TypeError, ValueError):
         temp = 18  # safe default
 
-    dew = temp - 6  # simple fake dewpoint; adjust if you like
+    dew = temp - max(0, metar.get("dewpoint_depression", 6) + get_zone_defaults(state.get("zone", "")).get("dewpoint_adjustment", 0))
 
     def fmt_t(t: int) -> str:
         if t < 0:
